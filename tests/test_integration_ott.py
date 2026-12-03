@@ -195,7 +195,87 @@ def test_deduplicacao_links_virtuais_e_movie2():
     print("[OK] Deduplicação determinística de links virtuais e assets/movie2.Mjpeg validados!")
 
 
+def test_histerese_anti_flapping_e_congestao():
+    print("\n=== A testar histerese anti-flapping e adaptação a congestão ===")
+    _reset_ott_state("n5")
+    enviados = []
+    orig_enviar = ott.enviar_para_vizinho
+    orig_reenviar = ott.reenviar_a_todos_exceto
+    ott.enviar_para_vizinho = lambda msg, ip: enviados.append((ip, msg))
+    ott.reenviar_a_todos_exceto = lambda msg, ip_ign: None
+
+    try:
+        ip_n9, ip_n6, ip_n2, ip_cli = "10.0.12.2", "10.0.11.1", "10.0.13.2", "10.0.18.20"
+        for ip in (ip_n9, ip_n6, ip_n2, ip_cli):
+            ott.vizinhos_ativos[ip] = object()
+        ott.atraso_vizinhos[ip_n9] = 5.0
+        ott.atraso_vizinhos[ip_n6] = 5.0
+        ott.atraso_vizinhos[ip_n2] = 5.0
+
+        # 1. Ronda 1: rota inicial via n9 (10.0 ms) ativada por cliente
+        ott.processar_anuncio(
+            {"tipo": "ANUNCIO", "servidor": "S1", "fluxo": "S1_V1", "metrica": 5.0, "seq": 1, "caminho": ["S1", "n10", "n9"]},
+            ip_n9,
+        )
+        ott.processar_ativacao({"tipo": "ATIVA", "fluxo": "S1_V1"}, ip_cli)
+        enviados.clear()
+
+        # 2. Ronda 2: chega PRIMEIRO rota pior via n2 (17.0 ms) e depois quase empatada via n6 (9.6 ms -> ganho 0.4ms < 1.0ms)
+        ott.processar_anuncio(
+            {"tipo": "ANUNCIO", "servidor": "S1", "fluxo": "S1_V1", "metrica": 12.0, "seq": 2, "caminho": ["S1", "n10", "n6", "n2"]},
+            ip_n2,
+        )
+        assert ott.tabela_rotas["S1_V1"]["origem"] == ip_n9, "Não deve saltar para rota pior (n2) na nova ronda"
+        assert enviados == [], f"Não devia enviar controlo em flapping: {enviados}"
+
+        ott.processar_anuncio(
+            {"tipo": "ANUNCIO", "servidor": "S1", "fluxo": "S1_V1", "metrica": 4.6, "seq": 2, "caminho": ["S1", "n10", "n6"]},
+            ip_n6,
+        )
+        assert ott.tabela_rotas["S1_V1"]["origem"] == ip_n9, "Diferença < HISTERESE_MS (0.4ms) não deve causar flapping"
+        assert enviados == [], f"Não devia trocar por 0.4ms de ruído: {enviados}"
+
+        # n9 envia a sua atualização normal da ronda 2 (10.0 ms) -> mantém-se estável em n9
+        ott.processar_anuncio(
+            {"tipo": "ANUNCIO", "servidor": "S1", "fluxo": "S1_V1", "metrica": 5.0, "seq": 2, "caminho": ["S1", "n10", "n9"]},
+            ip_n9,
+        )
+        assert ott.tabela_rotas["S1_V1"]["origem"] == ip_n9
+        assert ott.tabela_rotas["S1_V1"]["seq"] == 2
+        assert enviados == [], f"Atualização da própria origem não devia reenviar ATIVA/DESATIVA: {enviados}"
+
+        # 3. Congestão em n9 (sobe atraso do link para 60ms): na ronda 3, n6 (25ms) chega ANTES do n9 degradado (65ms)
+        ott.atraso_vizinhos[ip_n6] = 15.0
+        ott.processar_anuncio(
+            {"tipo": "ANUNCIO", "servidor": "S1", "fluxo": "S1_V1", "metrica": 10.0, "seq": 3, "caminho": ["S1", "n10", "n6"]},
+            ip_n6,
+        )
+        assert ott.tabela_rotas["S1_V1"]["origem"] == ip_n9, "Ainda aguarda confirmação de n9 na ronda 3"
+
+        ott.atraso_vizinhos[ip_n9] = 60.0
+        ott.processar_anuncio(
+            {"tipo": "ANUNCIO", "servidor": "S1", "fluxo": "S1_V1", "metrica": 5.0, "seq": 3, "caminho": ["S1", "n10", "n9"]},
+            ip_n9,
+        )
+        # Ao receber n9 degradado (65ms), deve detetar imediatamente a candidata fresca n6 (25ms) e comutar!
+        assert ott.tabela_rotas["S1_V1"]["origem"] == ip_n6, (
+            f"Congestão em n9 (65ms) devia comutar imediatamente para n6 (25ms), ficou em {ott.tabela_rotas['S1_V1']['origem']}"
+        )
+        assert ott.tabela_rotas["S1_V1"]["metrica"] == 25.0
+        assert enviados == [
+            (ip_n6, {"tipo": "ATIVA", "fluxo": "S1_V1"}),
+            (ip_n9, {"tipo": "DESATIVA", "fluxo": "S1_V1"}),
+        ], f"Comutação por congestão devia fazer make-before-break: {enviados}"
+
+        print("[OK] Histerese anti-flapping e adaptação automática a congestão validados!")
+    finally:
+        ott.enviar_para_vizinho = orig_enviar
+        ott.reenviar_a_todos_exceto = orig_reenviar
+        _reset_ott_state("")
+
+
 if __name__ == "__main__":
     test_integration()
     test_rerouting_desativa_origem_antiga_e_failover()
     test_deduplicacao_links_virtuais_e_movie2()
+    test_histerese_anti_flapping_e_congestao()

@@ -8,6 +8,8 @@ import subprocess
 
 from src.dados.data_plane import OverlayForwarder, StreamServer
 
+HISTERESE_MS = 1.0        # Margem mínima (ms) para trocar entre duas rotas vivas (evita route flapping)
+
 rotas_lock = threading.Lock()
 tabela_rotas = {}
 rotas_candidatas = {}     # Guarda rotas alternativas por fluxo/vizinho para failover rápido
@@ -257,7 +259,7 @@ def conectar_aos_vizinhos(node_id, neighbors, listen_port):
 
 
 def processar_anuncio(msg, ip_vizinho):
-    """[Elemento 2] Atualiza tabela de rotas com base no atraso acumulado, previne ciclos e desativa origem antiga."""
+    """[Elemento 2] Atualiza tabela de rotas por atraso acumulado com anti-ciclos, histerese anti-flapping e make-before-break."""
     id_fluxo = msg["fluxo"]
     servidor_id = msg.get("servidor", "S1")
     seq = msg.get("seq", 1)
@@ -276,13 +278,16 @@ def processar_anuncio(msg, ip_vizinho):
     desativar_origem_antiga = None
     rota_descoberta = False
     origem_alterada = False
+    ip_escolhido = ip_vizinho
+    metrica_escolhida = nova_metrica
+    caminho_escolhido = novo_caminho
 
     with rotas_lock:
         rota_atual = tabela_rotas.get(id_fluxo)
         if rota_atual and rota_atual["origem"] == "LOCAL":
             return
 
-        # Registar rota candidata deste vizinho para failover instantâneo se a origem atual cair
+        # Registar rota candidata deste vizinho para failover instantâneo e comparação anti-flapping
         candidatos = rotas_candidatas.setdefault(id_fluxo, {})
         candidatos[ip_vizinho] = {
             "servidor": servidor_id,
@@ -291,24 +296,65 @@ def processar_anuncio(msg, ip_vizinho):
             "caminho": caminho_recebido,
         }
 
-        if (rota_atual is None or 
-            seq > rota_atual.get("seq", 0) or 
-            (seq == rota_atual.get("seq", 0) and nova_metrica < rota_atual["metrica"])):
-            
+        deve_atualizar = False
+        if rota_atual is None:
+            deve_atualizar = True
+        else:
+            origem_atual = rota_atual["origem"]
+            seq_atual = rota_atual.get("seq", 0)
+            metrica_atual = rota_atual["metrica"]
+            origem_atual_viva = (origem_atual in vizinhos_ativos) and (metrica_atual != float("inf"))
+
+            if not origem_atual_viva:
+                # Origem anterior morta/inalcançável: aceita imediatamente qualquer rota válida
+                deve_atualizar = (seq >= seq_atual)
+            elif ip_vizinho == origem_atual:
+                # Atualização da própria origem atual numa nova ronda (ou melhoria na mesma ronda)
+                if seq > seq_atual or (seq == seq_atual and nova_metrica < metrica_atual):
+                    deve_atualizar = True
+                    # Se a origem atual degradou (ex.: congestão), verificar se já chegou nesta ronda
+                    # uma candidata alternativa significativamente melhor (> HISTERESE_MS)
+                    melhor_alt_ip = None
+                    melhor_alt = None
+                    for cand_ip, cand in candidatos.items():
+                        if cand_ip == ip_vizinho or cand_ip not in vizinhos_ativos:
+                            continue
+                        if cand_ip in rota_atual["destinos"]:
+                            continue
+                        if cand.get("seq", 0) < seq:
+                            continue
+                        if cand["metrica"] + HISTERESE_MS < nova_metrica:
+                            if melhor_alt is None or cand["metrica"] < melhor_alt["metrica"]:
+                                melhor_alt_ip = cand_ip
+                                melhor_alt = cand
+                    if melhor_alt_ip is not None:
+                        ip_escolhido = melhor_alt_ip
+                        metrica_escolhida = melhor_alt["metrica"]
+                        caminho_escolhido = list(melhor_alt.get("caminho", [])) + ([meu_id] if meu_id else [])
+            else:
+                # Anúncio de outro vizinho enquanto a origem atual está viva:
+                # só troca se ganhar pelo menos HISTERESE_MS (evita route flapping) ou se a origem estagnou >= 2 rondas
+                if seq >= seq_atual and (
+                    nova_metrica + HISTERESE_MS < metrica_atual
+                    or seq >= seq_atual + 2
+                ):
+                    deve_atualizar = True
+
+        if deve_atualizar:
             destinos_atuais = set(rota_atual["destinos"]) if rota_atual else set()
             estado_anterior = rota_atual["ativa"] if rota_atual else False
             origem_antiga = rota_atual["origem"] if rota_atual else None
             rota_descoberta = rota_atual is None
-            origem_alterada = origem_antiga is not None and origem_antiga != ip_vizinho
+            origem_alterada = origem_antiga is not None and origem_antiga != ip_escolhido
 
             # Evitar ciclo de encaminhamento UDP se a nova origem estava antes nos destinos
-            destinos_atuais.discard(ip_vizinho)
+            destinos_atuais.discard(ip_escolhido)
             estado_atual = estado_anterior and (bool(destinos_atuais) or id_fluxo in fluxos_em_play)
 
             tabela_rotas[id_fluxo] = {
                 "servidor": servidor_id,
-                "origem": ip_vizinho,
-                "metrica": nova_metrica,
+                "origem": ip_escolhido,
+                "metrica": metrica_escolhida,
                 "destinos": destinos_atuais,
                 "ativa": estado_atual,
                 "seq": seq
@@ -322,18 +368,18 @@ def processar_anuncio(msg, ip_vizinho):
 
             if rota_descoberta:
                 log_seguro(
-                    f"[*] Rota descoberta: {id_fluxo} via {ip_vizinho} "
-                    f"(Atraso: {nova_metrica} ms | Ronda: {seq})"
+                    f"[*] Rota descoberta: {id_fluxo} via {ip_escolhido} "
+                    f"(Atraso: {metrica_escolhida} ms | Ronda: {seq})"
                 )
             elif origem_alterada:
                 log_seguro(
                     f"[RE-ROTEAMENTO] Rota para '{id_fluxo}' transferida de "
-                    f"{origem_antiga} para {ip_vizinho} (Atraso: {nova_metrica} ms)!"
+                    f"{origem_antiga} para {ip_escolhido} (Atraso: {metrica_escolhida} ms)!"
                 )
             
     # Make-before-break: ativa primeiro a nova origem e depois poda a origem antiga (evita duplicados)
     if re_ativar_nova_origem:
-        enviar_para_vizinho({"tipo": "ATIVA", "fluxo": id_fluxo}, ip_vizinho)
+        enviar_para_vizinho({"tipo": "ATIVA", "fluxo": id_fluxo}, ip_escolhido)
     if desativar_origem_antiga:
         enviar_para_vizinho({"tipo": "DESATIVA", "fluxo": id_fluxo}, desativar_origem_antiga)
 
@@ -342,11 +388,11 @@ def processar_anuncio(msg, ip_vizinho):
             "tipo": "ANUNCIO",
             "servidor": servidor_id,
             "fluxo": id_fluxo,
-            "metrica": nova_metrica,
+            "metrica": metrica_escolhida,
             "seq": seq,
-            "caminho": novo_caminho,
+            "caminho": caminho_escolhido,
         }
-        reenviar_a_todos_exceto(msg_reenvio, ip_vizinho)
+        reenviar_a_todos_exceto(msg_reenvio, ip_escolhido)
 
 
 def processar_ativacao(msg, ip_vizinho):
