@@ -5,7 +5,7 @@
 O projeto implementa streaming multicast aplicacional sobre uma rede overlay e separa explicitamente a sinalização do transporte de vídeo:
 
 - **Plano de controlo (TCP / JSON — portas `9000` e `9001`):** o bootstrapper (`server.py`, Estratégia 2 da Etapa 1) distribui a lista de vizinhos a cada nó. Os nós overlay (`ott.py`) mantêm ligações TCP full-duplex entre vizinhos com `HELLO` simétrico, deduplicação determinística por `node_id` em links virtuais multi-hop (`_registar_hello_vizinho`), medição periódica de latência (`PING`/`PONG` a cada 5s, `RTT / 2`), inundação controlada por iniciativa do servidor (Estratégia 1 da Etapa 2) com mensagens `ANUNCIO` periódicas (10s) contendo métrica acumulada e vetor de caminho (`caminho`) anti-ciclos, ativação inversa (`ATIVA`), pruning seletivo (`DESATIVA`) e teste de percurso (`TRACE`, Etapa 3).
-- **Tolerância a falhas e otimização de rotas:** cada nó guarda rotas candidatas (`rotas_candidatas`) por vizinho e aplica histerese anti-*flapping* (`HISTERESE_MS = 1.0 ms`): só muda entre duas rotas vivas se o ganho for superior a `1.0 ms` (ou se a origem atual degradar por congestão face a uma candidata fresca da mesma ronda), aplicando *make-before-break* (`ATIVA` à nova origem + `DESATIVA` à origem antiga, evitando vídeo duplicado). Se a origem atual cair (quebra TCP), `limpar_rotas_vizinho_falhado` purga o nó morto e qualquer candidata que passe por ele (`caminho`) e comuta imediatamente para a rota alternativa viva com menor atraso acumulado.
+- **Tolerância a falhas e otimização de rotas:** cada nó guarda rotas candidatas (`rotas_candidatas`) por vizinho e aplica histerese anti-*flapping* (`HISTERESE_MS = 1.0 ms`): só muda entre duas rotas vivas se o ganho for superior a `1.0 ms` (ou se a origem atual degradar por congestão face a uma candidata fresca da mesma ronda, ou estagnar `>= 2` rondas), aplicando *make-before-break* (`ATIVA` à nova origem + `DESATIVA` à origem antiga, evitando vídeo duplicado). Se a origem atual cair (quebra TCP), `limpar_rotas_vizinho_falhado` purga o nó morto e qualquer candidata que passe por ele (`caminho`) e comuta imediatamente para a rota alternativa viva com menor atraso acumulado.
 - **Plano de dados (UDP / RTP — porta `25000`):** frames MJPEG são encapsulados em RTP RFC 3550 (12 bytes, `V=2`, `PT=26`) com o formato no fio `<stream_id>|<cabeçalho RTP 12B><payload JPEG>` (Estratégia 1 da Etapa 4). Os nós intermédios replicam datagramas em bruto (`split(b"|", 1)`) sem descodificar RTP nem JPEG (*zero-decode*).
 
 ## Estrutura do repositório
@@ -15,7 +15,7 @@ O projeto implementa streaming multicast aplicacional sobre uma rede overlay e s
 - `src/dados/rtp_packet.py` — codificação e descodificação de cabeçalhos RTP de 12 bytes (`RtpPacket`).
 - `src/dados/video_stream.py` — leitor sequencial de ficheiros `.Mjpeg` com repetição automática em loop no EOF (`VideoStream`).
 - `src/dados/data_plane.py` — `OverlayForwarder` (encaminhamento multicast UDP *zero-decode*) e `StreamServer` (multi-stream com controlo de framerate anti-drift via `time.perf_counter()`).
-- `src/dados/video_client.py` — cliente gráfico Tkinter/Pillow desacoplado via `queue.Queue(maxsize=5)` e fecho limpo (`WM_DELETE_WINDOW` → `DESATIVA` automático).
+- `src/dados/video_client.py` — cliente gráfico Tkinter/Pillow desacoplado via `queue.Queue(maxsize=5)` e fecho limpo via `WM_DELETE_WINDOW` (com `DESATIVA` automático disparado pelo `ott.py` ao fechar a janela).
 - `config/topology.conf` — topologia overlay em JSON (Cenário 3 em malha com 13 nós: 2 servidores `S1` e `S2`, 6 routers overlay `n10`, `n9`, `n6`, `n5`, `n2`, `n1` com links virtuais multi-hop sobre `n8` e `n4`, e 5 clientes `n20`, `n21`, `n22`, `n23`, `n17`).
 - `topologias/topology_tp2.xml` — cenário underlay do emulador CORE (25 nós: 10 routers configurados com `FRROSPFv2`/`FRRzebra`/`IPForward`, 5 switches e 10 PCs incluindo `S1` e `S2`), com atrasos realistas diferenciados (`5 ms` no tronco principal `n10-n9-n5-n2-n1`, `15–20 ms` nas rotas alternativas e `1 ms` nos links de acesso).
 - `assets/movie.Mjpeg` e `assets/movie2.Mjpeg` — dois ficheiros de vídeo distintos para demonstração multi-stream e multi-servidor.
@@ -25,7 +25,7 @@ O projeto implementa streaming multicast aplicacional sobre uma rede overlay e s
 - `scripts/run_all_tests.py` — executa todas as suites automatizadas (suporta `--no-gui`).
 - `scripts/demo_video_local.py` — demonstração local rápida do streaming `StreamServer -> VideoClient` sem CORE.
 - `tests/test_standalone.py` — testes unitários e de integração do plano de dados (RTP, loop MJPEG, forwarder, pipeline multi-stream e checklist técnica).
-- `tests/test_integration_ott.py` — testes de integração controlo↔dados, multicast, troca para rota mais rápida com `DESATIVA`, prevenção de ciclos, failover imediato por menor atraso, deduplicação TCP em links virtuais e validação de `assets/movie2.Mjpeg`.
+- `tests/test_integration_ott.py` — testes de integração controlo↔dados, multicast, troca para rota mais rápida com `DESATIVA`, prevenção de ciclos, failover imediato por menor atraso, deduplicação TCP em links virtuais, validação de `assets/movie2.Mjpeg`, histerese anti-*flapping* e adaptação a congestão.
 
 ## Estado de desenvolvimento
 
