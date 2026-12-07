@@ -126,7 +126,7 @@ def handle_peer(conn, addr, iniciador=False):
                 elif tipo == "PING":
                     enviar_para_vizinho({"tipo": "PONG", "ts": mensagem["ts"]}, ip_vizinho)
                 elif tipo == "PONG":
-                    rtt_ms = (time.time() - mensagem["ts"]) * 1000.0
+                    rtt_ms = max(0.0, (time.monotonic() - mensagem["ts"]) * 1000.0)
                     atraso_vizinhos[ip_vizinho] = round(rtt_ms / 2.0, 3)
                 elif tipo == "ANUNCIO":
                     processar_anuncio(mensagem, ip_vizinho)
@@ -218,7 +218,7 @@ def monitorizar_latencia_vizinhos():
     """[Elemento 1] Envia PING periódico com timestamp para medir atraso de cada link."""
     while True:
         time.sleep(5)
-        ts_atual = time.time()
+        ts_atual = time.monotonic()
         for ip in list(vizinhos_ativos.keys()):
             enviar_para_vizinho({"tipo": "PING", "ts": ts_atual}, ip)
 
@@ -252,7 +252,7 @@ def conectar_aos_vizinhos(node_id, neighbors, listen_port):
             s.connect((ip_viz, listen_port))
             s.settimeout(None)
             s.sendall((json.dumps({"tipo": "HELLO", "id": node_id}) + "\n").encode('utf-8'))
-            s.sendall((json.dumps({"tipo": "PING", "ts": time.time()}) + "\n").encode('utf-8'))
+            s.sendall((json.dumps({"tipo": "PING", "ts": time.monotonic()}) + "\n").encode('utf-8'))
             threading.Thread(target=handle_peer, args=(s, (ip_viz, listen_port), True), daemon=True).start()
         except Exception:
             print(f"[*] Vizinho {ip_viz} ainda não iniciou (ligará quando arrancar).")
